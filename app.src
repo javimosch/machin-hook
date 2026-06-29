@@ -1,0 +1,173 @@
+// machin-hook — a self-hostable webhook relay + live inspector, in one binary.
+//
+// Capture any HTTP request sent to /hook/<id>, watch it land live in the browser,
+// inspect headers + body, replay it to any URL, or forward it to your local app.
+// webhook.site + smee.io, minus the Node, the Docker, and the hosted dependency.
+// machweb + SQLite, pure MFL. Build static (musl) and the whole thing is ~100 kB.
+//
+// Compose: machin encode framework/machweb.src app.src > app.mfl && machin build app.mfl -o machin-hook
+
+type Req struct { n int  method string  path string  qs string  headers string  body string  remote string  ts int }
+type Rep struct { method string  headers string  body string }
+type Target struct { target string }
+type Conf struct { forward string }
+
+func newid() (s) { s = to_hex(rand_bytes(6)) }
+
+func unquote(s) (o) {
+    o = s
+    if len(s) >= 2 { if has_prefix(s, "\"") { o = substr(s, 1, len(s)-1) } }
+}
+
+func bin_exists(db, id) (ok) {
+    ok = 0
+    if sqlite_query(db, "SELECT id FROM bins WHERE id=?", []string{id}) != "[]" { ok = 1 }
+}
+
+func bin_forward(db, id) (fwd) {
+    rows := sqlite_query(db, "SELECT forward FROM bins WHERE id=?", []string{id})
+    fwd = ""
+    if rows != "[]" {
+        c := parse(rows, []Conf{})
+        fwd = c[0].forward
+    }
+}
+
+// ctype_of pulls Content-Type out of a stored headers JSON object (keys are lowercased),
+// so a replay/forward carries the one header the receiver needs to parse the body.
+func ctype_of(hjson) (ct) {
+    v, err := json_get(hjson, ".content-type")
+    ct = ""
+    if err == "" { ct = unquote(v) }
+}
+
+func ctype_lines(hjson) (out) {
+    out = []string{}
+    ct := ctype_of(hjson)
+    if ct != "" { out = append(out, "Content-Type: " + ct) }
+}
+
+// ---- capture: the heart of the tool ----
+
+func capture(db, req) (res) {
+    rest := param(req.path, "/hook/")        // "<id>", "<id>/sub/path", "<id>?a=b", "<id>/sub?a=b"
+    qs := ""
+    qi := index(rest, "?")
+    if qi >= 0 { qs = substr(rest, qi+1, len(rest)) }
+    // the bin id is just the first path segment; anything after is part of the captured path
+    id := rest
+    cut := -1
+    si := index(rest, "/")
+    if si >= 0 { cut = si }
+    if qi >= 0 { if cut < 0 || qi < cut { cut = qi } }
+    if cut >= 0 { id = substr(rest, 0, cut) }
+    if bin_exists(db, id) == 0 { res = not_found()  return res }
+
+    sqlite_exec(db, "INSERT INTO reqs(bin,method,path,qs,headers,body,remote,ts) VALUES(?,?,?,?,?,?,?,?)",
+        []string{id, req.method, req.path, qs, json(req.headers), req.body, req.remote, str(now())})
+
+    fwd := bin_forward(db, id)
+    if fwd != "" {
+        st, bd, er := http_request(req.method, fwd, ctype_lines(json(req.headers)), req.body)
+        st = st  bd = bd  er = er
+    }
+    res = with_header(ok_text("OK\n"), "X-Machin-Hook", id)
+}
+
+// ---- JSON API for the inspector ----
+
+func list_requests(db, id, after) (s) {
+    a := after
+    if a == "" { a = "0" }
+    s = sqlite_query(db, "SELECT n,method,path,qs,headers,body,remote,ts FROM reqs WHERE bin=? AND n>? ORDER BY n DESC LIMIT 200", []string{id, a})
+}
+
+func max_n(db, id) (v) {
+    rows := sqlite_query(db, "SELECT COALESCE(MAX(n),0) AS m FROM reqs WHERE bin=?", []string{id})
+    mv, err := json_get(rows, "[0].m")
+    v = parse_int(mv)
+}
+
+// req_stream is the "oh damn" feature: an SSE stream that pushes each new request the
+// instant it's captured. It polls the DB (no cross-goroutine plumbing needed) and exits
+// the moment the browser disconnects (sse_data < 0).
+func req_stream(db, id) (res) {
+    res = sse(func(conn) {
+        last := max_n(db, id)
+        for {
+            rows := sqlite_query(db, "SELECT n,method,path,qs,headers,body,remote,ts FROM reqs WHERE bin=? AND n>? ORDER BY n ASC", []string{id, str(last)})
+            arr := parse(rows, []Req{})
+            for _, r := range arr {
+                if sse_data(conn, json(r)) < 0 { return }
+                last = r.n
+            }
+            sleep(900)
+        }
+    })
+}
+
+func do_replay(db, req, id, nstr) (res) {
+    t := parse(req.body, Target{})
+    if t.target == "" { res = bad_request("missing target")  return res }
+    rows := sqlite_query(db, "SELECT method,headers,body FROM reqs WHERE bin=? AND n=?", []string{id, nstr})
+    if rows == "[]" { res = not_found()  return res }
+    one := parse(rows, []Rep{})[0]
+    st, bd, er := http_request(one.method, t.target, ctype_lines(one.headers), one.body)
+    res = ok_json("{\"status\":" + str(st) + ",\"err\":\"" + er + "\",\"body\":" + json(bd) + "}")
+}
+
+func do_config(db, req, id) (res) {
+    c := parse(req.body, Conf{})
+    sqlite_exec(db, "UPDATE bins SET forward=? WHERE id=?", []string{c.forward, id})
+    res = ok_json("{\"forward\":" + json(c.forward) + "}")
+}
+
+// ---- routing ----
+
+func handle(db, req) (res) {
+    p := req.path
+    if has_prefix(p, "/hook/") { res = capture(db, req)  return res }
+
+    path := p
+    qi := index(p, "?")
+    if qi >= 0 { path = substr(p, 0, qi) }
+
+    if path == "/" { res = ok_html(home_page())  return res }
+    if path == "/new" {
+        id := newid()
+        sqlite_exec(db, "INSERT INTO bins(id,forward,created) VALUES(?,?,?)", []string{id, "", str(now())})
+        res = redirect("/b/" + id)
+        return res
+    }
+
+    parts := split(path, "/")                 // "/b/<id>/sub/<n>" -> ["","b","<id>","sub","<n>"]
+    if len(parts) >= 3 {
+        if parts[1] == "b" {
+            id := parts[2]
+            if bin_exists(db, id) == 0 { res = not_found()  return res }
+            if len(parts) == 3 { res = ok_html(inspector_page(id))  return res }
+            sub := parts[3]
+            if sub == "requests" { res = ok_json(list_requests(db, id, query(req, "after")))  return res }
+            if sub == "stream" { res = req_stream(db, id)  return res }
+            if sub == "config" { res = do_config(db, req, id)  return res }
+            if sub == "clear" { sqlite_exec(db, "DELETE FROM reqs WHERE bin=?", []string{id})  res = ok_json("{\"ok\":1}")  return res }
+            if sub == "replay" {
+                if len(parts) >= 5 { res = do_replay(db, req, id, parts[4])  return res }
+            }
+        }
+    }
+    res = not_found()
+}
+
+func main() {
+    db := sqlite_open("hook.db")
+    sqlite_exec(db, "PRAGMA journal_mode=WAL")
+    sqlite_exec(db, "PRAGMA busy_timeout=4000")
+    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS bins(id TEXT PRIMARY KEY, forward TEXT, created INTEGER)")
+    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS reqs(n INTEGER PRIMARY KEY AUTOINCREMENT, bin TEXT, method TEXT, path TEXT, qs TEXT, headers TEXT, body TEXT, remote TEXT, ts INTEGER)")
+    port := 8080
+    pe := env("PORT")
+    if pe != "" { port = parse_int(pe) }
+    println("machin-hook listening on http://localhost:" + str(port))
+    serve(port, func(req) { return handle(db, req) })
+}
